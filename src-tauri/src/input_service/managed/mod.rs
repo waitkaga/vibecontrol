@@ -213,6 +213,8 @@ pub struct RuntimeStatus {
     pub effective_profile_id: Option<String>,
     #[serde(default)]
     pub driver_installed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone_driver_installed: bool,
     #[serde(default)]
     pub driver_state: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -550,6 +552,22 @@ fn reconcile_registered_instances(
     *preserved = next_preserved;
     *store = next_store;
 }
+fn resolve_managed_profile_key<'a>(
+    kind: &str,
+    input: &'a str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if let Some(canonical) = crate::devices::descriptor_registry::profile_key(kind, input) {
+        return Some(std::borrow::Cow::Borrowed(canonical));
+    }
+    if kind == "axonkeyMobile" {
+        let trimmed = input.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 96 && !trimmed.chars().any(char::is_control) {
+            return Some(std::borrow::Cow::Borrowed(trimmed));
+        }
+    }
+    None
+}
+
 fn normalize_instance(instance: &mut Instance) {
     for profile in &mut instance.profiles {
         let behaviors = profile
@@ -559,9 +577,16 @@ fn normalize_instance(instance: &mut Instance) {
         *behaviors = std::mem::take(behaviors)
             .into_iter()
             .map(|(input, behavior)| {
-                let key = crate::devices::descriptor_registry::profile_key(&instance.kind, &input)
+                let key = resolve_managed_profile_key(&instance.kind, &input)
                     .expect("validated profile input has a descriptor key");
-                (if key == input { input } else { key.to_string() }, behavior)
+                (
+                    if key.as_ref() == input {
+                        input
+                    } else {
+                        key.into_owned()
+                    },
+                    behavior,
+                )
             })
             .collect();
     }
@@ -673,15 +698,13 @@ fn validate(store: &Store) -> Result<(), String> {
             };
             let mut inputs = HashSet::new();
             for (input, mapping) in maps {
-                let Some(key) =
-                    crate::devices::descriptor_registry::profile_key(&instance.kind, input)
-                else {
+                let Some(key) = resolve_managed_profile_key(&instance.kind, input) else {
                     return Err(format!("设备不支持此输入或序列过长：{input}"));
                 };
                 if raw_trigger_action_count(mapping) > 256 {
                     return Err(format!("设备不支持此输入或序列过长：{input}"));
                 }
-                if !inputs.insert(key) {
+                if !inputs.insert(key.into_owned()) {
                     return Err(format!("同一输入重复配置：{input}"));
                 }
             }
@@ -710,9 +733,7 @@ fn sanitize_loaded_instance_inputs(instance: &mut Instance) {
         let mut seen = HashSet::new();
         let mut sanitized = serde_json::Map::with_capacity(obj.len());
         for (input, value) in std::mem::take(obj) {
-            let Some(canonical) =
-                crate::devices::descriptor_registry::profile_key(&instance.kind, &input)
-            else {
+            let Some(canonical) = resolve_managed_profile_key(&instance.kind, &input) else {
                 log::warn!(
                     target: "axonkey::devices",
                     "Ignoring unsupported input '{input}' on loaded instance {}",
@@ -720,8 +741,9 @@ fn sanitize_loaded_instance_inputs(instance: &mut Instance) {
                 );
                 continue;
             };
-            if seen.insert(canonical.to_string()) {
-                sanitized.insert(canonical.to_string(), value);
+            let canonical_str = canonical.into_owned();
+            if seen.insert(canonical_str.clone()) {
+                sanitized.insert(canonical_str, value);
             }
         }
         *obj = sanitized;
@@ -738,12 +760,13 @@ fn instance_mapping_errors(instance: &Instance) -> BTreeMap<String, BTreeMap<Str
         };
         let mut by_input = BTreeMap::new();
         for (input, raw_triggers) in obj {
-            let canonical = crate::devices::descriptor_registry::profile_key(&instance.kind, input)
-                .unwrap_or(input);
+            let canonical = resolve_managed_profile_key(&instance.kind, input)
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_else(|| input.clone());
             if let Some(reason) =
                 super::inspect_raw_trigger_errors(raw_triggers, Some(&valid_profile_ids))
             {
-                by_input.insert(canonical.to_string(), reason);
+                by_input.insert(canonical, reason);
             }
         }
         if !by_input.is_empty() {
@@ -1567,6 +1590,18 @@ impl InputReader {
             Self::Test => Ok(0),
         }
     }
+
+    fn needs_fast_poll(&self) -> bool {
+        match self {
+            Self::Hid(_) => true,
+            #[cfg(target_os = "macos")]
+            Self::A15(_) => true,
+            #[cfg(target_os = "macos")]
+            Self::Remote(_) => false,
+            #[cfg(test)]
+            Self::Test => false,
+        }
+    }
 }
 fn active_mappings(instance: &Instance) -> HashMap<String, TriggerBehaviors> {
     instance
@@ -1998,6 +2033,25 @@ fn merge_driver_devices(
     }
 }
 
+/// Sleep until the next piece of work, keeping an 8 ms cap while any
+/// direct-HID or HID-voice reader is polled by this loop.
+fn next_wait(
+    now: Instant,
+    next_scan: Instant,
+    next_periodic: Instant,
+    fast_poll: bool,
+) -> Duration {
+    let cap = if fast_poll {
+        Duration::from_millis(8)
+    } else {
+        Duration::from_millis(50)
+    };
+    next_scan
+        .min(next_periodic)
+        .saturating_duration_since(now)
+        .clamp(Duration::from_millis(1), cap)
+}
+
 fn run(shared: Arc<Shared>) {
     let _session = HidSession::acquire();
     let mut api = match HidApi::new() {
@@ -2020,8 +2074,7 @@ fn run(shared: Arc<Shared>) {
     let mut sessions: HashMap<String, String> = HashMap::new();
     let start = Instant::now();
     let mut next_scan = Instant::now();
-    let mut next_event = Instant::now();
-    let mut next_usage = Instant::now();
+    let mut next_periodic = Instant::now();
     let mut voice_sessions = HashMap::<String, String>::new();
     // OS Bluetooth inventory queries can be slow. Keep them off the HID read loop.
     let (pair_tx, pair_rx) = sync_channel(1);
@@ -2421,7 +2474,7 @@ fn run(shared: Arc<Shared>) {
                 && (direct_hid || instance.kind != "rc003")
                 && !readers.contains_key(&instance.id)
             {
-                // Retry an open error on the next scan, not on every 8 ms tick.
+                // Retry an open error on the next scan, not on every tick.
                 let retry = scanning
                     || !failures
                         .get(&instance.id)
@@ -2651,8 +2704,9 @@ fn run(shared: Arc<Shared>) {
                 let _ = reply.send(Err("当前平台不支持手动控制录音".into()));
             }
         }
-        if Instant::now() >= next_usage {
-            next_usage = Instant::now() + Duration::from_millis(40);
+        let periodic_due = Instant::now() >= next_periodic;
+        if periodic_due {
+            next_periodic = Instant::now() + Duration::from_millis(40);
             let mut recording = HashMap::new();
             for instance in &configs {
                 let mut active = statuses
@@ -2711,8 +2765,7 @@ fn run(shared: Arc<Shared>) {
             }
             snapshot.runtime = statuses;
         }
-        if Instant::now() >= next_event {
-            next_event = Instant::now() + Duration::from_millis(40);
+        if periodic_due {
             for (id, reader) in &mut readers {
                 if let Some((values, down)) = reader.engine.take_update() {
                     let key = |id: String| {
@@ -2737,7 +2790,17 @@ fn run(shared: Arc<Shared>) {
                 }
             }
         }
-        thread::sleep(Duration::from_millis(8));
+        // Keep an 8 ms poll cadence while any direct-HID or HID-voice reader is
+        // active; otherwise wake on the nearest 40 ms periodic / scan deadline.
+        let fast_poll = readers
+            .values()
+            .any(|reader| reader.device.needs_fast_poll());
+        thread::sleep(next_wait(
+            Instant::now(),
+            next_scan,
+            next_periodic,
+            fast_poll,
+        ));
     }
     drop(readers);
     #[cfg(windows)]
@@ -3019,6 +3082,42 @@ fn save_profile_switch_for_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_wait_follows_the_nearest_deadline() {
+        let now = Instant::now();
+        let periodic = now + Duration::from_millis(40);
+        assert_eq!(
+            next_wait(now, now + Duration::from_secs(2), periodic, false),
+            Duration::from_millis(40)
+        );
+        assert_eq!(
+            next_wait(now, now + Duration::from_millis(10), periodic, false),
+            Duration::from_millis(10)
+        );
+        // A due deadline must not spin the loop; a far one must not delay
+        // shutdown or settings changes beyond the cap.
+        assert_eq!(
+            next_wait(now, now, periodic, false),
+            Duration::from_millis(1)
+        );
+        let far = now + Duration::from_secs(5);
+        assert_eq!(next_wait(now, far, far, false), Duration::from_millis(50));
+
+        // Direct-HID and HID-voice readers retain an 8 ms poll cadence.
+        assert_eq!(
+            next_wait(now, now + Duration::from_secs(2), periodic, true),
+            Duration::from_millis(8)
+        );
+        assert_eq!(
+            next_wait(now, now + Duration::from_millis(4), periodic, true),
+            Duration::from_millis(4)
+        );
+        assert_eq!(
+            next_wait(now, now, periodic, true),
+            Duration::from_millis(1)
+        );
+    }
     #[test]
     fn legacy_output_selection_is_ignored_and_removed_on_save() {
         let original = instance("remote", "physical-remote");

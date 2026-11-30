@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+} from 'react'
 import { createPortal } from 'react-dom'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -51,6 +61,10 @@ import { DeviceSettingsDrawer } from '../shared/DeviceSettingsDrawer'
 import { DeviceWorkspaceHeader, type WorkspaceDeviceOption } from '../shared/DeviceWorkspaceHeader'
 import { KivoScreenEditor } from '../kivo-k18-lite/KivoScreenEditor'
 import { DeviceBindingPicker } from './IntegrationControls'
+
+const MobileDeviceConnectionCard = lazy(() =>
+  import('../axonkey-mobile/MobileDeviceConnectionCard').then(mod => ({ default: mod.MobileDeviceConnectionCard })),
+)
 import {
   defaultRecordingMode,
   deviceMatchesKind,
@@ -59,9 +73,10 @@ import {
   getLocalCloudDescriptorOverrides,
   getSupportPackages,
   instanceState,
+  instanceStatusLabel,
+  isNetworkManagedKind,
   localCloudOverrideWarningText,
   packageFor,
-  stateLabel,
   subscribeSupportPackages,
   supportsWindowsDriver,
   supportsDeviceInformation,
@@ -615,25 +630,29 @@ export function InstanceWorkspace({
     inputWarnings,
   )
   const diagramTabLabel = instance.kind === 'xboxBluetooth' ? '手柄' : singleLaneWorkspace ? '控制器' : '遥控器'
+  const isNetworkDevice = isNetworkManagedKind(instance.kind)
   const showCalibrationButton =
     !!voice &&
-    (voice.transport === 'gatt' || (usesHidVoice(instance.kind) && (platform === 'windows' || platform === 'macos')))
+    (voice.transport === 'gatt' ||
+      ((usesHidVoice(instance.kind) || voice.transport === 'network') &&
+        (platform === 'windows' || platform === 'macos')))
   const standbyVoiceLabel = '语音待机'
   const voiceDeviceTitle = platform === 'macos' ? '虚拟麦克风：MiRemoteV 2ch' : '虚拟麦克风：Quarbor Virtual Microphone'
   const supportsDriver = supportsWindowsDriver(instance.kind)
+  const hasDriverTarget = Boolean(instance.binding || isNetworkDevice)
   const ready = status?.state === 'exclusive'
   const connectionState = native ? instanceState(instance, controller.snapshot) : undefined
-  const connectionLabel = native ? stateLabel(connectionState) : '预览模式'
+  const connectionLabel = native ? instanceStatusLabel(instance, controller.snapshot) : '预览模式'
   const deviceOffline =
     native && platform === 'windows' && supportsDriver && !!instance.binding && status?.driverState === 'offline'
   const driverMissing =
-    native && platform === 'windows' && supportsDriver && (!instance.binding || status?.driverState === 'missing')
-  const currentDriverAction = instance.binding && driverAction?.instanceId === instance.id ? driverAction : null
+    native && platform === 'windows' && supportsDriver && (!hasDriverTarget || status?.driverState === 'missing')
+  const currentDriverAction = hasDriverTarget && driverAction?.instanceId === instance.id ? driverAction : null
   const driverRunning = currentDriverAction?.status === 'running'
   const driverRestartRequired = currentDriverAction?.status === 'restartRequired'
   const driverInstalled = status?.driverInstalled === true
   const driverCommunicationError =
-    native && platform === 'windows' && supportsDriver && instance.binding && driverInstalled && !deviceOffline
+    native && platform === 'windows' && supportsDriver && hasDriverTarget && driverInstalled && !deviceOffline
       ? status?.error
       : null
   const driverBusy = driverAction?.status === 'running'
@@ -690,11 +709,13 @@ export function InstanceWorkspace({
       ? (currentDriverAction?.message ?? '需要重启 Windows 后继续安装驱动。')
       : deviceOffline
         ? '设备不在线'
-        : !instance.binding
+        : !hasDriverTarget
           ? '尚未绑定物理设备，请先绑定设备，再安装按键驱动。'
           : driverRunning
             ? '正在安装按键驱动，请完成 Windows 管理员授权…'
-            : '按键驱动未安装，请先安装此设备的按键驱动。'
+            : isNetworkDevice
+              ? '当前未检测到 Quarbor 按键驱动（安装后可支持唤醒豆包语音等防注入全局热键）。'
+              : '按键驱动未安装，请先安装此设备的按键驱动。'
   if (profile.quick) {
     const quickTriggerBinding = findQuickOverlayTriggerBinding(instance, profile.id)
     return (
@@ -837,9 +858,9 @@ export function InstanceWorkspace({
                 type="button"
                 className="managed-driver-notice-install"
                 disabled={driverBusy}
-                onClick={instance.binding ? () => onInstallDriver(instance.id) : onBind}
+                onClick={hasDriverTarget ? () => onInstallDriver(instance.id) : onBind}
               >
-                {!instance.binding
+                {!hasDriverTarget
                   ? '绑定设备'
                   : driverRunning
                     ? '正在安装…'
@@ -854,7 +875,7 @@ export function InstanceWorkspace({
         )}
         <aside className="mapping-device-rail panel-surface">
           <section className="managed-instance-status" aria-label="设备状态">
-            {instance.binding ? (
+            {instance.binding || isNetworkDevice ? (
               <span
                 className={`managed-instance-connection${connectionState === 'exclusive' ? ' ready' : status?.error ? ' warning' : ''}`}
                 title={connectionLabel}
@@ -986,7 +1007,13 @@ export function InstanceWorkspace({
               <DeviceRecordingStatus
                 recording={recording}
                 onToggle={voice.engine === 'cmiot-a15.g7221' ? () => void toggleRecording() : undefined}
-                disabled={!native || !instance.enabled || !informationAvailable || !ready || recordingPending}
+                disabled={
+                  !native ||
+                  !instance.enabled ||
+                  (!informationAvailable && !isNetworkDevice) ||
+                  !ready ||
+                  recordingPending
+                }
                 idleLabel={standbyVoiceLabel}
                 title={voiceDeviceTitle}
                 amplitudes={voiceAmplitudes}
@@ -1005,6 +1032,16 @@ export function InstanceWorkspace({
                 </button>
               )}
             </div>
+          )}
+          {instance.kind === 'axonkeyMobile' && (
+            <Suspense fallback={null}>
+              <MobileDeviceConnectionCard
+                native={native}
+                instanceId={instance.id}
+                controller={controller}
+                onToast={onToast}
+              />
+            </Suspense>
           )}
         </aside>
         <MappingColumnSplitter panel="diagram" onResize={width => panelLayout.resize('diagram', width)} />
@@ -1203,7 +1240,7 @@ export function InstanceWorkspace({
                       {native && !deviceOffline && !driverRestartRequired && (
                         <button
                           type="button"
-                          disabled={driverBusy || !instance.binding}
+                          disabled={driverBusy || !hasDriverTarget}
                           onClick={() => onInstallDriver(instance.id)}
                         >
                           {driverRunning ? '正在安装…' : driverInstalled ? '重新安装驱动' : '安装驱动'}
@@ -1223,7 +1260,8 @@ export function InstanceWorkspace({
                       </div>
                     </div>
                   )}
-                  {voiceModes.includes('hold') &&
+                  {voice?.transport !== 'network' &&
+                    voiceModes.includes('hold') &&
                     voiceModes.includes('click') &&
                     (platform === 'windows' || platform === 'macos') && (
                       <label className="settings-form-row">
@@ -1263,31 +1301,33 @@ export function InstanceWorkspace({
                     <span className="settings-form-label">设备型号：</span>
                     <span className="settings-form-control">{pkg.model}</span>
                   </div>
-                  <div className="settings-form-row">
-                    <span className="settings-form-label" id="instance-binding-label">
-                      物理设备：
-                    </span>
-                    <div className="settings-form-control managed-instance-binding-control">
-                      {instance.binding ? (
-                        <BoundDeviceInfo
-                          binding={instance.binding}
-                          device={boundDevice}
-                          onRebind={onBind}
-                          onUnbind={unbindDevice}
-                          disabled={pendingPhysicalAction !== null}
-                        />
-                      ) : (
-                        <DeviceBindingPicker
-                          labelledBy="instance-binding-label"
-                          value=""
-                          devices={availableDevices}
-                          onChange={binding => {
-                            if (binding) update(item => ({ ...item, binding }))
-                          }}
-                        />
-                      )}
+                  {!isNetworkDevice && (
+                    <div className="settings-form-row">
+                      <span className="settings-form-label" id="instance-binding-label">
+                        物理设备：
+                      </span>
+                      <div className="settings-form-control managed-instance-binding-control">
+                        {instance.binding ? (
+                          <BoundDeviceInfo
+                            binding={instance.binding}
+                            device={boundDevice}
+                            onRebind={onBind}
+                            onUnbind={unbindDevice}
+                            disabled={pendingPhysicalAction !== null}
+                          />
+                        ) : (
+                          <DeviceBindingPicker
+                            labelledBy="instance-binding-label"
+                            value=""
+                            devices={availableDevices}
+                            onChange={binding => {
+                              if (binding) update(item => ({ ...item, binding }))
+                            }}
+                          />
+                        )}
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
                 <div className="managed-remove">
                   {confirmRemove ? (
