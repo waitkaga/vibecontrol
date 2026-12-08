@@ -40,11 +40,19 @@ use tauri::{Manager, PhysicalPosition, PhysicalSize};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 
 const MAIN_WINDOW_LABEL: &str = "main";
+const MAIN_WINDOW_WIDTH: f64 = 1180.0;
+const MAIN_WINDOW_HEIGHT: f64 = 820.0;
+const MAIN_WINDOW_MIN_WIDTH: f64 = 980.0;
+const MAIN_WINDOW_MIN_HEIGHT: f64 = 680.0;
 const TRAY_SHOW_ID: &str = "tray-show";
 const TRAY_QUIT_ID: &str = "tray-quit";
 const AUTOSTART_ARG: &str = "--autostart";
 const LEGACY_AUTOSTART_MARKER: &str = "autostart-initialized";
 const BACKGROUND_AUTOSTART_MARKER: &str = "autostart-background-initialized";
+const NATIVE_SETTINGS_CACHE_KEY: &str = "axonkey.native-runtime-settings.v1";
+const LEGACY_SETTINGS_KEY: &str = "axonkey.settings.v1";
+const AUDIO_SETTINGS_KEY: &str = "axonkey.audio-settings.v2";
+const CLI_WINDOW_IDLE_DESTROY_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
 #[allow(dead_code)]
 const PERMISSION_HELPER_WIDTH: f64 = 368.0;
 #[allow(dead_code)]
@@ -52,6 +60,16 @@ const PERMISSION_HELPER_HEIGHT: f64 = 356.0;
 const RUNTIME_LOG_FILE_BASENAME: &str = "axonkey";
 const RUNTIME_LOG_MAX_BYTES: u128 = 5_000_000;
 const RUNTIME_LOG_KEEP_FILES: usize = 5;
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+static ALLOW_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CLI_WINDOW_IDLE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
@@ -264,18 +282,97 @@ fn apply_permission_helper_mode(
     Ok(())
 }
 
-fn show_main_window(app: &tauri::AppHandle) {
-    #[cfg(target_os = "macos")]
-    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
-
-    #[cfg(target_os = "windows")]
-    warn_if_isolated_windows_desktop();
-
+fn ensure_main_window(
+    app: &tauri::AppHandle,
+    visible: bool,
+) -> Result<tauri::WebviewWindow, String> {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        return Ok(window);
     }
+    tauri::WebviewWindowBuilder::new(
+        app,
+        MAIN_WINDOW_LABEL,
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("Axonkey")
+    .inner_size(MAIN_WINDOW_WIDTH, MAIN_WINDOW_HEIGHT)
+    .min_inner_size(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT)
+    .resizable(true)
+    .visible(visible)
+    .build()
+    .map_err(|error| error.to_string())
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    CLI_WINDOW_IDLE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        let _ = handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+
+        #[cfg(target_os = "windows")]
+        warn_if_isolated_windows_desktop();
+
+        match ensure_main_window(&handle, true) {
+            Ok(window) => {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+            Err(error) => {
+                log::error!(
+                    target: "axonkey::runtime",
+                    "Failed to open main window: {error}"
+                );
+            }
+        }
+    });
+}
+
+fn ensure_cli_main_window(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let already_exists = handle.get_webview_window(MAIN_WINDOW_LABEL).is_some();
+        if let Err(error) = ensure_main_window(&handle, false) {
+            log::error!(
+                target: "axonkey::cli",
+                "Failed to wake main window for CLI request: {error}"
+            );
+            return;
+        }
+        cli_ipc::notify_request(&handle);
+        if !already_exists {
+            schedule_cli_window_recycle(&handle);
+        }
+    });
+}
+
+pub(crate) fn schedule_cli_window_recycle(app: &tauri::AppHandle) {
+    let epoch = CLI_WINDOW_IDLE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let recycle_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(CLI_WINDOW_IDLE_DESTROY_DELAY).await;
+        if CLI_WINDOW_IDLE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch {
+            return;
+        }
+        let handle = recycle_app.clone();
+        let _ = recycle_app.run_on_main_thread(move || {
+            if CLI_WINDOW_IDLE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch {
+                return;
+            }
+            let Some(window) = handle.get_webview_window(MAIN_WINDOW_LABEL) else {
+                return;
+            };
+            if window.is_visible().unwrap_or(true) {
+                return;
+            }
+            log::info!(
+                target: "axonkey::cli",
+                "Destroying hidden main window after idle CLI request to reclaim WebView memory"
+            );
+            let _ = window.destroy();
+        });
+    });
 }
 
 // Windows 10/11 Virtual Desktops (Win+Tab) still bind processes to the `Default`
@@ -396,6 +493,7 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
             if event.id() == TRAY_SHOW_ID {
                 show_main_window(app);
             } else if event.id() == TRAY_QUIT_ID {
+                ALLOW_EXIT.store(true, std::sync::atomic::Ordering::Release);
                 app.exit(0);
             }
         });
@@ -428,11 +526,6 @@ fn install_tray(_app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-#[tauri::command]
-fn ping() -> &'static str {
-    "ok"
-}
-
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LogInfo {
@@ -450,11 +543,6 @@ fn runtime_log_info(app: &tauri::AppHandle) -> Result<LogInfo, String> {
         directory: directory.to_string_lossy().into_owned(),
         current_file: current_file.to_string_lossy().into_owned(),
     })
-}
-
-#[tauri::command]
-fn get_log_info(app: tauri::AppHandle) -> Result<LogInfo, String> {
-    runtime_log_info(&app)
 }
 
 #[tauri::command]
@@ -1187,7 +1275,7 @@ async fn uninstall_bound_device_drivers(
     }
 }
 
-#[tauri::command]
+#[cfg(target_os = "windows")]
 fn open_windows_settings(page: String) -> Result<(), String> {
     let target = match page.as_str() {
         "bluetooth" => "ms-settings:bluetooth",
@@ -1197,24 +1285,14 @@ fn open_windows_settings(page: String) -> Result<(), String> {
         _ => return Err("Unsupported settings page".into()),
     };
     log::info!(target: "axonkey::runtime", "Opening Windows settings page: {page}");
-
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("start")
-            .arg("")
-            .arg(target)
-            .spawn()
-            .map_err(|error| format!("Cannot open Windows settings: {error}"))?;
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = target;
-        Err("Windows settings are only available on Windows".into())
-    }
+    std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("start")
+        .arg("")
+        .arg(target)
+        .spawn()
+        .map_err(|error| format!("Cannot open Windows settings: {error}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1512,39 +1590,6 @@ fn is_axonkey_mobile_instance(app: &tauri::AppHandle, instance_id: Option<&str>)
 }
 
 #[tauri::command]
-fn probe_audio_available(
-    instance_id: Option<String>,
-    audio_service: tauri::State<'_, AudioServiceManager>,
-    app: tauri::AppHandle,
-) -> Result<bool, String> {
-    if is_axonkey_mobile_instance(&app, instance_id.as_deref()) {
-        if let Some(mobile_host) = app.try_state::<mobile_host::MobileHostHandle>() {
-            return Ok(mobile_host.audio_status_and_level().0.driver_installed);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        audio_service.refresh(instance_id.as_deref());
-        Ok(audio_service
-            .status(instance_id.as_deref())
-            .driver_installed)
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        Ok(audio_service
-            .status(instance_id.as_deref())
-            .driver_installed)
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = audio_service;
-        Ok(false)
-    }
-}
-
-#[tauri::command]
 async fn probe_windows_audio_driver(app: tauri::AppHandle) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
@@ -1831,6 +1876,7 @@ async fn toggle_device_recording(
 
 #[tauri::command]
 async fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    ALLOW_EXIT.store(true, std::sync::atomic::Ordering::Release);
     let restart_app = app.clone();
     app_restart::restart_after_shutdown(
         move || shutdown_device_services(&app),
@@ -2092,17 +2138,17 @@ fn enrich_device_snapshot_with_app(app: &tauri::AppHandle, snapshot: &mut Device
 }
 
 #[tauri::command]
-fn device_snapshot(
+async fn device_snapshot(
     manager: tauri::State<'_, DeviceManager>,
     audio_service: tauri::State<'_, AudioServiceManager>,
     app: tauri::AppHandle,
-) -> DeviceSnapshot {
+) -> Result<DeviceSnapshot, String> {
     let mut snapshot = manager.snapshot();
     apply_gatt_recording_status(&mut snapshot, &audio_service);
     if let Some(mobile_host) = app.try_state::<mobile_host::MobileHostHandle>() {
         mobile_host.enrich_device_snapshot(&mut snapshot);
     }
-    snapshot
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -2253,18 +2299,105 @@ fn reorder_device_instances(
     Ok(snapshot)
 }
 
-#[tauri::command]
-fn update_input_settings(
+fn apply_native_settings(
     settings: NativeSettings,
-    input_service: tauri::State<'_, InputService>,
-    mouse_service: tauri::State<'_, MouseService>,
-    manager: tauri::State<'_, DeviceManager>,
+    input_service: &InputService,
+    mouse_service: &MouseService,
+    manager: &DeviceManager,
 ) -> Result<(), String> {
-    log::debug!(target: "axonkey::runtime", "Applying input settings from frontend");
     recording_overlay::set_enabled(settings.show_recording_overlay)?;
     manager.set_enabled(settings.enabled);
     input_service.update_settings(settings.clone())?;
     mouse_service.update_settings(&settings)
+}
+
+fn hydrate_native_settings_from_store(app: &tauri::AppHandle) {
+    let Some(store) = app.try_state::<app_storage::AppConfigStore>() else {
+        return;
+    };
+    let entries = match store.snapshot() {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::warn!(
+                target: "axonkey::runtime",
+                "Cannot read persisted settings during headless startup: {error}"
+            );
+            return;
+        }
+    };
+
+    if let Some(raw) = entries
+        .get(NATIVE_SETTINGS_CACHE_KEY)
+        .or_else(|| entries.get(LEGACY_SETTINGS_KEY))
+    {
+        match serde_json::from_str::<NativeSettings>(raw) {
+            Ok(settings) => {
+                if let (Some(input), Some(mouse), Some(manager)) = (
+                    app.try_state::<InputService>(),
+                    app.try_state::<MouseService>(),
+                    app.try_state::<DeviceManager>(),
+                ) {
+                    if let Err(error) = apply_native_settings(settings, &input, &mouse, &manager) {
+                        log::warn!(
+                            target: "axonkey::runtime",
+                            "Failed to hydrate persisted input settings: {error}"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "axonkey::runtime",
+                    "Ignoring unreadable persisted input settings: {error}"
+                );
+            }
+        }
+    }
+
+    if let Some(raw_audio) = entries.get(AUDIO_SETTINGS_KEY) {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_audio) {
+            if let Some(audio) = app.try_state::<AudioServiceManager>() {
+                if let Some(gain) = parsed
+                    .get("gain")
+                    .and_then(|value| value.as_i64())
+                    .and_then(|value| i16::try_from(value).ok())
+                {
+                    let _ = audio.set_gain_db(None, gain);
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(stretch) = parsed
+                    .get("stretchCompensation")
+                    .and_then(|value| value.as_bool())
+                {
+                    let _ = audio.set_stretch_compensation(None, stretch);
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn update_input_settings(
+    settings: serde_json::Value,
+    input_service: tauri::State<'_, InputService>,
+    mouse_service: tauri::State<'_, MouseService>,
+    manager: tauri::State<'_, DeviceManager>,
+    config_store: tauri::State<'_, app_storage::AppConfigStore>,
+) -> Result<(), String> {
+    log::debug!(target: "axonkey::runtime", "Applying input settings from frontend");
+    let parsed: NativeSettings = serde_json::from_value(settings.clone())
+        .map_err(|error| format!("Invalid input settings payload: {error}"))?;
+    if let Ok(serialized) = serde_json::to_string(&settings) {
+        let mut updates = std::collections::BTreeMap::new();
+        updates.insert(NATIVE_SETTINGS_CACHE_KEY.to_string(), Some(serialized));
+        if let Err(error) = config_store.update(updates) {
+            log::warn!(
+                target: "axonkey::runtime",
+                "Failed to cache native runtime settings: {error}"
+            );
+        }
+    }
+    apply_native_settings(parsed, &input_service, &mouse_service, &manager)
 }
 
 #[tauri::command]
@@ -2392,6 +2525,7 @@ fn start_device_services(app: &tauri::AppHandle) -> Result<(), String> {
         mobile_host.sync_from_device_snapshot(&initial_snapshot);
     }
     app.state::<InputService>().set_event_app(app.clone());
+    hydrate_native_settings_from_store(app);
     Ok(())
 }
 
@@ -2423,6 +2557,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if args.iter().any(|arg| arg == cli_ipc::REQUEST_FLAG) {
                 log::info!(target: "axonkey::cli", "Existing instance received a CLI request");
+                ensure_cli_main_window(app);
                 return;
             }
             if args_request_autostart(args) {
@@ -2441,7 +2576,6 @@ pub fn run() {
                 })
                 .build(),
         )
-        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![AUTOSTART_ARG]),
@@ -2521,8 +2655,12 @@ pub fn run() {
             }
             if launched_from_cli_request() {
                 log::info!(target: "axonkey::cli", "CLI launch will remain in the background");
+                ensure_cli_main_window(app.handle());
             } else if launched_from_autostart() {
-                log::info!(target: "axonkey::runtime", "Autostart launch will remain in the background");
+                log::info!(
+                    target: "axonkey::runtime",
+                    "Autostart launch will remain headless in the background"
+                );
             } else {
                 show_main_window(app.handle());
             }
@@ -2543,10 +2681,11 @@ pub fn run() {
             if window.label() != MAIN_WINDOW_LABEL {
                 return;
             }
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
-                log::debug!(target: "axonkey::runtime", "Main window hidden after close request");
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                log::info!(
+                    target: "axonkey::runtime",
+                    "Closing main window to release WebView memory while keeping tray services active"
+                );
 
                 #[cfg(target_os = "macos")]
                 let _ = window
@@ -2585,19 +2724,12 @@ pub fn run() {
             mobile_host::mobile_host_rename_peer,
             mobile_host::mobile_host_revoke_peer,
             mobile_host::mobile_host_get_deck,
-            mobile_host::mobile_host_update_deck,
-            mobile_host::mobile_host_get_bindings,
-            mobile_host::mobile_host_set_tile_binding,
-            mobile_host::mobile_host_apply_preset,
             quick_overlay::preview_clipboard_overlay,
             quick_overlay::select_clipboard_overlay_item,
-            clipboard_history::get_clipboard_history,
             clipboard_history::clear_clipboard_history,
-            ping,
             app_storage::load_app_config,
             app_storage::update_app_config,
             get_platform,
-            get_log_info,
             open_log_directory,
             launch_driver_action,
             probe_legacy_audio_driver,
@@ -2605,7 +2737,6 @@ pub fn run() {
             install_device_driver,
             unbind_device_instance,
             uninstall_bound_device_drivers,
-            open_windows_settings,
             open_system_settings,
             set_permission_helper_mode,
             reveal_current_app,
@@ -2615,7 +2746,6 @@ pub fn run() {
             request_macos_permission,
             probe_system_state,
             dismiss_microphone_driver_warning,
-            probe_audio_available,
             probe_audio_state,
             probe_windows_audio_driver,
             restart_audio_service,
@@ -2647,7 +2777,6 @@ pub fn run() {
             cli_ipc::cli_executable_path,
             cli_ipc::cli_poll_requests,
             cli_ipc::cli_write_response,
-            cli_ipc::cli_cancel_request,
             connection_troubleshoot::diagnose_connection_issues,
             capture_set_workbench_active,
             capture_list_candidates,
@@ -2664,11 +2793,24 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Axonkey")
         .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
-                shutdown_device_services(app);
+            match event {
+                tauri::RunEvent::ExitRequested { api, code, .. } => {
+                    if code.is_none() && !ALLOW_EXIT.load(std::sync::atomic::Ordering::Acquire) {
+                        api.prevent_exit();
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen {
+                    has_visible_windows: false,
+                    ..
+                } => {
+                    show_main_window(app);
+                }
+                tauri::RunEvent::Exit => {
+                    shutdown_device_services(app);
+                }
+                _ => {}
             }
-            #[cfg(not(windows))]
-            let _ = (app, event);
         });
 }
 
